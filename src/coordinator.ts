@@ -145,6 +145,10 @@ const TRACKING_PHASES = new Set<Phase>(["OPENING", "SEPARATED", "ALL_OPEN"]);
 const GATEWAY_NIGHT_CLOSE_CODE = 1000;
 const GATEWAY_RESUME_CLOSE_CODE = 4000;
 const GATEWAY_WATCHDOG_MS = 30_000;
+// Alarmがどの分岐にも入らずに終わった場合でも連鎖を切らさないための
+// フォールバック間隔。ウォッチドッグ（30秒）より少し長く、通常の
+// 再試行（5分）より短く置き、異常時の復旧を急ぎつつ二重駆動を避ける。
+const ALARM_CHAIN_FALLBACK_MS = 60_000;
 const GATEWAY_RECONNECT_INITIAL_DELAY_MS = 500;
 const GATEWAY_DRAIN_GRACE_MS = 30_000;
 const GATEWAY_NIGHT_CLOSE_WAIT_MS = 2_000;
@@ -286,7 +290,12 @@ export class NightCoordinator {
 
       const body = rawBody as { operation?: unknown; scheduledTime?: unknown };
       const operation = body.operation;
-      if (operation !== "open" && operation !== "open_deep" && operation !== "close") {
+      if (
+        operation !== "open" &&
+        operation !== "open_deep" &&
+        operation !== "close" &&
+        operation !== "verify_close"
+      ) {
         return Response.json({ ok: false, error: "Invalid operation" }, { status: 400 });
       }
 
@@ -370,11 +379,19 @@ export class NightCoordinator {
     } catch (error) {
       this.logOperationError("alarm", error);
       await this.scheduleRetry("alarm", error);
+    } finally {
+      // どの分岐にも入らずに戻る経路（例：OPENINGでdate_jstが無い）が
+      // あっても、Alarm連鎖が切れてDOが二度と起きなくならないようにする。
+      try {
+        await this.ensureAlarmChain();
+      } catch (fallbackError) {
+        this.logOperationError("alarm chain fallback", fallbackError);
+      }
     }
   }
 
   private async runOperation(
-    operation: "open" | "open_deep" | "close",
+    operation: "open" | "open_deep" | "close" | "verify_close",
     scheduledTime: number,
   ): Promise<void> {
     try {
@@ -407,6 +424,8 @@ export class NightCoordinator {
         await this.beginOpen(dateJst);
       } else if (operation === "open_deep") {
         await this.beginOpenDeep(dateJst);
+      } else if (operation === "verify_close") {
+        await this.verifyClose(scheduledTime);
       } else {
         await this.beginClose(japanIsoDateKey(scheduledTime));
       }
@@ -932,6 +951,27 @@ export class NightCoordinator {
     this.setState("phase", "ALL_OPEN");
     this.setState("pending_operation", "");
     await this.scheduleGatewayWatchdog();
+  }
+
+  private async verifyClose(scheduledTime: number): Promise<void> {
+    // 閉鎖Cronの30分後（08:30 JST）と1時間半後（09:30 JST）に走る事後
+    // 検証。閉鎖が滞っていた場合だけ、保存済みの日付で閉鎖を駆動する。
+    // Cron式を1本にまとめた都合で夜の途中（00:30／03:30 JST）にも呼ば
+    // れるが、対象の夜が終わっていない場合は何もしない冪等な操作にする。
+    const dateJst = this.getState("date_jst") ?? japanIsoDateKey(scheduledTime);
+    if (Date.now() < japanNightEndMs(dateJst)) {
+      return;
+    }
+    const phase = this.getPhase();
+    if (phase === "CLOSED" || phase === "BLOCKED") {
+      return;
+    }
+    console.warn(`Close verification found phase ${phase} after the night ended; driving the close`);
+    if (phase === "CLOSING" || phase === "REPORTING" || phase === "ROLE_SYNC") {
+      await this.continueClosing();
+    } else {
+      await this.beginClose(dateJst);
+    }
   }
 
   private async beginClose(dateJst: string): Promise<void> {
@@ -2467,6 +2507,39 @@ export class NightCoordinator {
       this.setState("alarm_due", String(timestamp));
       await this.ctx.storage.setAlarm(timestamp);
     }
+  }
+
+  private ensureAlarmChain(): Promise<void> {
+    // scheduleAlarmAtと同じ直列化チェーンで「保留中Alarmの有無」を判定
+    // してから登録する。チェーンの外でgetAlarmだけ読むと、並行する
+    // scheduleAlarmAtと競合して、張られているのに張り直したり、逆に
+    // 張られていないのに見逃したりする可能性がある。
+    const ensured = this.alarmScheduleChain.then(
+      () => this.ensureAlarmChainInternal(),
+      () => this.ensureAlarmChainInternal(),
+    );
+    this.alarmScheduleChain = ensured.catch(() => undefined);
+    return ensured;
+  }
+
+  private async ensureAlarmChainInternal(): Promise<void> {
+    // CLOSED／BLOCKEDでは次回CronまでAlarmは不要なので対象外にする。
+    // それ以外のphaseで保留中Alarmが無ければ、連鎖が切れてDOが二度と
+    // 起きない状態なので、フォールバックAlarmを必ず張る。
+    const phase = this.getPhase();
+    if (phase === "CLOSED" || phase === "BLOCKED") {
+      return;
+    }
+    const existing = await this.ctx.storage.getAlarm();
+    if (existing !== null) {
+      return;
+    }
+    console.warn(
+      `Alarm chain had no pending alarm in phase ${phase}; re-arming a fallback alarm`,
+    );
+    const timestamp = Date.now() + ALARM_CHAIN_FALLBACK_MS;
+    this.setState("alarm_due", String(timestamp));
+    await this.ctx.storage.setAlarm(timestamp);
   }
 
   private isMessageTrackingEnabled(): boolean {

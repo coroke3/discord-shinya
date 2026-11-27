@@ -15,13 +15,19 @@ import {
 } from "../src/config";
 
 describe("新しい深夜チャンネル構成", () => {
-  it("JSTの日付と3段階のCron操作を計算する", () => {
+  it("JSTの日付とCron操作を計算する", () => {
     expect(japanDateKey(Date.UTC(2026, 7, 28, 15, 0))).toBe("08-29");
     expect(japanDateKey(Date.UTC(2026, 7, 28, 23, 0))).toBe("08-29");
     expect(operationForScheduledTime(Date.UTC(2026, 7, 28, 15, 0))).toBe("open");
     expect(operationForScheduledTime(Date.UTC(2026, 7, 28, 18, 0))).toBe("open_deep");
     expect(operationForScheduledTime(Date.UTC(2026, 7, 28, 23, 0))).toBe("close");
+    expect(operationForScheduledTime(Date.UTC(2026, 7, 28, 23, 30))).toBe("verify_close");
+    expect(operationForScheduledTime(Date.UTC(2026, 7, 29, 0, 0))).toBe("verify_close");
+    expect(operationForScheduledTime(Date.UTC(2026, 7, 29, 0, 30))).toBe("verify_close");
+    expect(operationForScheduledTime(Date.UTC(2026, 7, 28, 15, 30))).toBe("verify_close");
+    expect(operationForScheduledTime(Date.UTC(2026, 7, 28, 18, 30))).toBe("verify_close");
     expect(operationForScheduledTime(Date.UTC(2026, 7, 28, 16, 0))).toBeNull();
+    expect(operationForScheduledTime(Date.UTC(2026, 7, 28, 16, 30))).toBeNull();
     expect(() => japanIsoDateKey(Number.MAX_SAFE_INTEGER)).toThrow("Invalid timestamp");
   });
 
@@ -193,7 +199,7 @@ describe("新しい深夜チャンネル構成", () => {
       messagePartial: true,
       usagePartial: true,
     })).toBe(
-      "今日のメッセージ数：123件以上（一部欠測）\n今日の来場者数：45人以上（一部欠測）\n賑わい：678.9\n今日もお疲れ様でした！おはようございます！",
+      "今日のメッセージ数：123件以上\n今日の来場者数：45人以上\n賑わい：678.9\n今日もお疲れ様でした！おはようございます！",
     );
   });
 

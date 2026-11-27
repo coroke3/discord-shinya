@@ -1,7 +1,8 @@
-export const NIGHT_CRON = "0 15,18,23 * * *";
+export const NIGHT_CRON = "0,30 0,15,18,23 * * *";
 export const OPEN_UTC_HOUR = 15;
 export const DEEP_OPEN_UTC_HOUR = 18;
 export const CLOSE_UTC_HOUR = 23;
+export const VERIFY_CLOSE_UTC_MINUTE = 30;
 export const TIME_ZONE = "Asia/Tokyo";
 export const MESSAGE_LOG_CHANNEL_ID = "1543273845257928747";
 export const EXPECTED_CHANNEL_COUNT = 10;
@@ -66,7 +67,7 @@ export interface ChannelNames {
   deepVoice: readonly [string, string];
 }
 
-export type ScheduledOperation = "open" | "open_deep" | "close" | null;
+export type ScheduledOperation = "open" | "open_deep" | "close" | "verify_close" | null;
 export type ManagedChannelKind =
   | "normal_text"
   | "normal_voice"
@@ -173,8 +174,26 @@ export function japanDateKey(timestampMs: number): string {
   return japanIsoDateKey(timestampMs).slice(5);
 }
 
+const CRON_UTC_HOURS: readonly number[] = [
+  0,
+  OPEN_UTC_HOUR,
+  DEEP_OPEN_UTC_HOUR,
+  CLOSE_UTC_HOUR,
+];
+
 export function operationForScheduledTime(timestampMs: number): ScheduledOperation {
-  const utcHour = new Date(timestampMs).getUTCHours();
+  const scheduled = new Date(timestampMs);
+  const utcHour = scheduled.getUTCHours();
+  const utcMinute = scheduled.getUTCMinutes();
+  if (utcMinute === VERIFY_CLOSE_UTC_MINUTE && CRON_UTC_HOURS.includes(utcHour)) {
+    // Cron式を1本にまとめた都合で、検証は08:30／09:30 JSTだけでなく
+    // 00:30／03:30 JSTにも発火する。夜の途中ではCoordinator側が無処理に
+    // する冪等な操作として扱う。
+    return "verify_close";
+  }
+  if (utcMinute !== 0) {
+    return null;
+  }
   if (utcHour === OPEN_UTC_HOUR) {
     return "open";
   }
@@ -183,6 +202,11 @@ export function operationForScheduledTime(timestampMs: number): ScheduledOperati
   }
   if (utcHour === CLOSE_UTC_HOUR) {
     return "close";
+  }
+  if (utcHour === 0) {
+    // 09:00 JST。1本化したCron式では00:00 UTCも発火するため、閉鎖の
+    // 事後検証として扱う（対象の夜は既に終わっている）。
+    return "verify_close";
   }
   return null;
 }
@@ -328,10 +352,10 @@ export function buildMessageCountLog(
   qualifiers: ReportQualifiers = {},
 ): string {
   const messageLabel = qualifiers.messagePartial
-    ? `今日のメッセージ数：${messageCount}件以上（一部欠測）`
+    ? `今日のメッセージ数：${messageCount}件以上`
     : `今日のメッセージ数：${messageCount}件`;
   const visitorLabel = qualifiers.usagePartial
-    ? `今日の来場者数：${visitorCount}人以上（一部欠測）`
+    ? `今日の来場者数：${visitorCount}人以上`
     : `今日の来場者数：${visitorCount}人`;
   const bustleLabel = `賑わい：${bustleSeconds / 100}`;
   return [

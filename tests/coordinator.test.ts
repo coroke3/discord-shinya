@@ -948,3 +948,150 @@ describe("NightCoordinator 深層ロール同期", () => {
     expect(storage.sql.roleSyncQueue.get(userId)).toBe("add");
   });
 });
+
+describe("NightCoordinator クローズ自己復旧", () => {
+  it("どの分岐にも入らないAlarmでも連鎖フォールバックを再アームする", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-08-29T00:10:00+09:00"));
+    const storage = new MemoryStorage();
+    const coordinator = createCoordinator(storage);
+    // OPENINGでdate_jstが無い状態は、従来はどの分岐にも入らず
+    // Alarmを張らないまま戻り、連鎖が切れてDOが起きなくなっていた。
+    storage.sql.state.set("phase", "OPENING");
+    storage.sql.state.delete("date_jst");
+    storage.sql.state.set("gateway_connected", "0");
+
+    await coordinator.alarm();
+
+    expect(await storage.getAlarm()).toBe(Date.now() + 60_000);
+    expect(storage.sql.state.get("phase")).toBe("OPENING");
+  });
+
+  it("既に次のAlarmが張られている場合はフォールバックで上書きしない", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-08-29T01:00:00+09:00"));
+    const storage = new MemoryStorage();
+    const coordinator = createCoordinator(storage);
+    attachOpenSocket(coordinator);
+
+    await coordinator.alarm();
+
+    // ALL_OPENのウォッチドッグ（30秒）がそのまま残る。
+    expect(await storage.getAlarm()).toBe(Date.now() + 30_000);
+  });
+
+  it("CLOSEDではフォールバックAlarmを張らない", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-08-29T12:00:00+09:00"));
+    const storage = new MemoryStorage();
+    const coordinator = createCoordinator(storage);
+    storage.sql.state.set("phase", "CLOSED");
+    storage.sql.state.set("gateway_connected", "0");
+
+    await coordinator.alarm();
+
+    expect(await storage.getAlarm()).toBeNull();
+  });
+
+  it("verify_closeは夜の途中では閉鎖を駆動しない", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-08-29T03:30:00+09:00"));
+    const storage = new MemoryStorage();
+    const coordinator = createCoordinator(storage);
+    const privateCoordinator = coordinator as unknown as {
+      verifyClose: (scheduledTime: number) => Promise<void>;
+      beginClose: (dateJst: string) => Promise<void>;
+      continueClosing: () => Promise<void>;
+    };
+    const beginClose = vi.spyOn(privateCoordinator, "beginClose").mockResolvedValue();
+    const continueClosing = vi.spyOn(privateCoordinator, "continueClosing").mockResolvedValue();
+
+    await privateCoordinator.verifyClose(Date.UTC(2026, 7, 28, 18, 30));
+
+    expect(beginClose).not.toHaveBeenCalled();
+    expect(continueClosing).not.toHaveBeenCalled();
+    expect(storage.sql.state.get("phase")).toBe("ALL_OPEN");
+  });
+
+  it("verify_closeは閉鎖時刻を過ぎて未完了なら保存済み日付で閉鎖を駆動する", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-08-29T08:35:00+09:00"));
+    const storage = new MemoryStorage();
+    const coordinator = createCoordinator(storage);
+    const privateCoordinator = coordinator as unknown as {
+      verifyClose: (scheduledTime: number) => Promise<void>;
+      beginClose: (dateJst: string) => Promise<void>;
+      continueClosing: () => Promise<void>;
+    };
+    const beginClose = vi.spyOn(privateCoordinator, "beginClose").mockResolvedValue();
+    const continueClosing = vi.spyOn(privateCoordinator, "continueClosing").mockResolvedValue();
+
+    await privateCoordinator.verifyClose(Date.UTC(2026, 7, 28, 23, 30));
+
+    expect(beginClose).toHaveBeenCalledWith("2026-08-29");
+    expect(continueClosing).not.toHaveBeenCalled();
+  });
+
+  it("verify_closeはCLOSINGなら継続し、CLOSEDなら何もしない", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-08-29T09:35:00+09:00"));
+
+    const closingStorage = new MemoryStorage();
+    const closingCoordinator = createCoordinator(closingStorage);
+    closingStorage.sql.state.set("phase", "CLOSING");
+    const closingPrivate = closingCoordinator as unknown as {
+      verifyClose: (scheduledTime: number) => Promise<void>;
+      beginClose: (dateJst: string) => Promise<void>;
+      continueClosing: () => Promise<void>;
+    };
+    const closingBegin = vi.spyOn(closingPrivate, "beginClose").mockResolvedValue();
+    const closingContinue = vi.spyOn(closingPrivate, "continueClosing").mockResolvedValue();
+
+    await closingPrivate.verifyClose(Date.UTC(2026, 7, 29, 0, 30));
+
+    expect(closingContinue).toHaveBeenCalledTimes(1);
+    expect(closingBegin).not.toHaveBeenCalled();
+
+    const closedStorage = new MemoryStorage();
+    const closedCoordinator = createCoordinator(closedStorage);
+    closedStorage.sql.state.set("phase", "CLOSED");
+    const closedPrivate = closedCoordinator as unknown as {
+      verifyClose: (scheduledTime: number) => Promise<void>;
+      beginClose: (dateJst: string) => Promise<void>;
+      continueClosing: () => Promise<void>;
+    };
+    const closedBegin = vi.spyOn(closedPrivate, "beginClose").mockResolvedValue();
+    const closedContinue = vi.spyOn(closedPrivate, "continueClosing").mockResolvedValue();
+
+    await closedPrivate.verifyClose(Date.UTC(2026, 7, 29, 0, 30));
+
+    expect(closedBegin).not.toHaveBeenCalled();
+    expect(closedContinue).not.toHaveBeenCalled();
+  });
+
+  it("operation APIがverify_closeを受理し、不正な操作は拒否する", async () => {
+    const storage = new MemoryStorage();
+    const coordinator = createCoordinator(storage);
+    // CLOSEDにしておくと、受理後の検証処理は無処理で終わる。
+    storage.sql.state.set("phase", "CLOSED");
+
+    const accepted = await coordinator.fetch(
+      new Request("https://discord-shinya.internal/operation", {
+        method: "POST",
+        body: JSON.stringify({
+          operation: "verify_close",
+          scheduledTime: Date.UTC(2026, 7, 28, 23, 30),
+        }),
+      }),
+    );
+    expect(accepted.status).toBe(202);
+
+    const rejected = await coordinator.fetch(
+      new Request("https://discord-shinya.internal/operation", {
+        method: "POST",
+        body: JSON.stringify({ operation: "verify", scheduledTime: Date.UTC(2026, 7, 28, 23, 30) }),
+      }),
+    );
+    expect(rejected.status).toBe(400);
+  });
+});
