@@ -3161,6 +3161,14 @@ export class NightCoordinator {
   }
 
   private setState(key: string, value: string): void {
+    // 同じ値の書き直しは SQLite の行書き込みだけを消費して何も変えない。
+    // Durable Objects 無料枠の行書き込み上限（アカウント全体で1日100,000行）
+    // に当たると、その後の集計が欠測するため、書く前に現在の値を読み、
+    // 値が変わるときだけ書く。読みは毎回ストレージへ聞くので、保存済みの
+    // 状態との乖離は起きない。
+    if (this.getState(key) === value) {
+      return;
+    }
     this.ctx.storage.sql.exec(
       "INSERT INTO service_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
       key,
